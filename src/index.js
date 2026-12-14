@@ -14,7 +14,7 @@ export default {
       if (request.headers.get('Upgrade') !== 'websocket') {
         return new Response('Expected WebSocket', { status: 426 });
       }
-      const roomName = url.searchParams.get('room') || 'fps-arena-1';
+      const roomName = url.searchParams.get('room') || 'urban-arena-1';
       const roomId = env.GAME_ROOM.idFromName(roomName);
       return env.GAME_ROOM.get(roomId).fetch(request);
     }
@@ -24,7 +24,17 @@ export default {
 };
 
 // ============================================================================
-// Durable Object: 3D FPS 데스매치 게임 서버
+// 무기 스펙 정의 (서버 권위 검증용)
+// ============================================================================
+const WEAPONS = {
+  pistol: { id: 'pistol', name: 'P250 권총', cost: 0, damage: 25, cooldown: 240, speed: 2.2, spread: 0.01 },
+  smg:    { id: 'smg',    name: 'MP5 기관단총', cost: 2, damage: 20, cooldown: 105, speed: 2.4, spread: 0.035 },
+  rifle:  { id: 'rifle',  name: 'AK-47 돌격소총', cost: 4, damage: 38, cooldown: 165, speed: 2.8, spread: 0.018 },
+  sniper: { id: 'sniper', name: 'AWP 저격소총', cost: 7, damage: 100, cooldown: 950, speed: 4.5, spread: 0.001 },
+};
+
+// ============================================================================
+// Durable Object: 3D 시가전 FPS 데스매치 서버
 // ============================================================================
 export class GameRoom {
   constructor(state, env) {
@@ -32,25 +42,46 @@ export class GameRoom {
     this.sessions = new Map();
     this.players = new Map();
     this.bullets = [];
-    this.arenaSize = 80; // -40 ~ +40 미터 크기
-    // 3D 장애물 (중심 좌표 x, y, z 및 크기 w, h, d)
+    this.arenaSize = 96; // 96m x 96m 시가전 맵
+
+    // 현실적인 시가전 오브젝트 배치 (type으로 클라이언트에서 텍스처/재질 구분)
+    // stair: 경사로/계단 (해당 영역 위를 걸어 올라갈 수 있음)
     this.obstacles = [
-      { x: 0, y: 2, z: 0, w: 6, h: 4, d: 6 },
-      { x: -16, y: 1.5, z: -14, w: 8, h: 3, d: 3 },
-      { x: 16, y: 1.5, z: 14, w: 8, h: 3, d: 3 },
-      { x: -15, y: 2.5, z: 15, w: 4, h: 5, d: 4 },
-      { x: 15, y: 2.5, z: -15, w: 4, h: 5, d: 4 },
+      // 중앙 2층 전술 벙커 본체 & 옥상 바닥
+      { x: 0, y: 2.0, z: 0, w: 12, h: 4.0, d: 10, type: 'building' },
+      // 중앙 벙커로 올라가는 양쪽 계단(경사로)
+      { x: -8.5, y: 2.0, z: 0, w: 5, h: 4.0, d: 3.5, type: 'stair', dir: 'x+' },
+      { x: 8.5, y: 2.0, z: 0, w: 5, h: 4.0, d: 3.5, type: 'stair', dir: 'x-' },
+
+      // 화물 컨테이너 (붉은색/파란색)
+      { x: -22, y: 1.5, z: -16, w: 4, h: 3.0, d: 10, type: 'container_red' },
+      { x: 22, y: 1.5, z: 16, w: 4, h: 3.0, d: 10, type: 'container_blue' },
+      { x: -18, y: 1.5, z: 22, w: 10, h: 3.0, d: 4, type: 'container_blue' },
+      { x: 18, y: 1.5, z: -22, w: 10, h: 3.0, d: 4, type: 'container_red' },
+
+      // 나무 크레이트(보급 상자) 엄폐물
+      { x: -12, y: 0.9, z: -8, w: 1.8, h: 1.8, d: 1.8, type: 'crate' },
+      { x: -10.2, y: 0.9, z: -8, w: 1.8, h: 1.8, d: 1.8, type: 'crate' },
+      { x: -11.1, y: 2.7, z: -8, w: 1.8, h: 1.8, d: 1.8, type: 'crate' },
+
+      { x: 12, y: 0.9, z: 8, w: 1.8, h: 1.8, d: 1.8, type: 'crate' },
+      { x: 10.2, y: 0.9, z: 8, w: 1.8, h: 1.8, d: 1.8, type: 'crate' },
+
+      // 콘크리트 방호벽 (바리케이드)
+      { x: 0, y: 0.65, z: -18, w: 8, h: 1.3, d: 0.8, type: 'concrete' },
+      { x: 0, y: 0.65, z: 18, w: 8, h: 1.3, d: 0.8, type: 'concrete' },
+      { x: -26, y: 0.65, z: 0, w: 0.8, h: 1.3, d: 8, type: 'concrete' },
+      { x: 26, y: 0.65, z: 0, w: 0.8, h: 1.3, d: 8, type: 'concrete' },
     ];
+
     this.tickInterval = null;
   }
 
   async fetch(request) {
     const url = new URL(request.url);
-    const name = (url.searchParams.get('name') || 'Agent').slice(0, 14);
-
+    const name = (url.searchParams.get('name') || 'Soldier').slice(0, 14);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-
     this.handleSession(server, name);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -58,8 +89,8 @@ export class GameRoom {
   handleSession(ws, name) {
     ws.accept();
     const id = crypto.randomUUID().slice(0, 8);
-    const colors = ['#00f3ff', '#ff007f', '#00ff66', '#ffaa00', '#b84dff', '#ffff00'];
-    const color = colors[Math.floor(Math.random() * colors.length)];
+    const teamColors = ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
+    const color = teamColors[Math.floor(Math.random() * teamColors.length)];
 
     const spawn = this.getSafeSpawn();
     const player = {
@@ -67,14 +98,17 @@ export class GameRoom {
       name,
       color,
       x: spawn.x,
-      y: 0, // 발바닥 기준 높이 (0 = 바닥)
+      y: 0,
       z: spawn.z,
       vy: 0,
       yaw: 0,
       pitch: 0,
       hp: 100,
-      kills: 0,
+      kills: 0,        // 총 킬 수
+      credits: 0,      // 무기 구매용 사용 가능 킬 포인트
       deaths: 0,
+      weapon: 'pistol',
+      ownedWeapons: ['pistol'],
       input: { f: false, b: false, l: false, r: false, jump: false },
       lastShot: 0,
       deadUntil: 0,
@@ -88,6 +122,7 @@ export class GameRoom {
       id,
       arenaSize: this.arenaSize,
       obstacles: this.obstacles,
+      weapons: WEAPONS,
     }));
 
     if (!this.tickInterval) this.startLoop();
@@ -104,6 +139,8 @@ export class GameRoom {
           p.pitch = msg.pitch;
         } else if (msg.type === 'shoot') {
           this.spawnBullet(p);
+        } else if (msg.type === 'buy') {
+          this.handleBuyWeapon(p, msg.weaponId);
         }
       } catch (e) {}
     });
@@ -122,21 +159,68 @@ export class GameRoom {
     ws.addEventListener('error', cleanup);
   }
 
+  handleBuyWeapon(p, weaponId) {
+    const spec = WEAPONS[weaponId];
+    if (!spec) return;
+
+    // 이미 보유한 무기면 즉시 장착
+    if (p.ownedWeapons.includes(weaponId)) {
+      p.weapon = weaponId;
+      return;
+    }
+
+    // 킬 크레딧이 충분하면 구매 후 장착
+    if (p.credits >= spec.cost) {
+      p.credits -= spec.cost;
+      p.ownedWeapons.push(weaponId);
+      p.weapon = weaponId;
+    }
+  }
+
   getSafeSpawn() {
-    const limit = this.arenaSize / 2 - 4;
-    for (let i = 0; i < 25; i++) {
+    const limit = this.arenaSize / 2 - 6;
+    for (let i = 0; i < 30; i++) {
       const x = (Math.random() * 2 - 1) * limit;
       const z = (Math.random() * 2 - 1) * limit;
-      if (!this.collidesWithObstacles(x, 0, z, 1.0, 2.0)) {
+      if (!this.collidesHorizontal(x, 0, z, 1.2, 2.0)) {
         return { x, z };
       }
     }
-    return { x: -25, z: -25 };
+    return { x: -35, z: -35 };
   }
 
-  // 3D AABB 충돌 검사 (플레이어 반경 r, 키 h)
-  collidesWithObstacles(x, y, z, r, h) {
+  // 현재 (x, z) 위치에서 밟고 설 수 있는 바닥/옥상/계단 높이 계산
+  getSupportHeight(x, y, z, r) {
+    let supportY = 0;
     for (const obs of this.obstacles) {
+      const halfW = obs.w / 2 + r * 0.5;
+      const halfD = obs.d / 2 + r * 0.5;
+      if (Math.abs(x - obs.x) <= halfW && Math.abs(z - obs.z) <= halfD) {
+        if (obs.type === 'stair') {
+          const minX = obs.x - obs.w / 2;
+          const maxX = obs.x + obs.w / 2;
+          const ratio = obs.dir === 'x+'
+            ? Math.max(0, Math.min(1, (x - minX) / obs.w))
+            : Math.max(0, Math.min(1, (maxX - x) / obs.w));
+          const stairTop = ratio * obs.h;
+          if (y + 0.6 >= stairTop) {
+            supportY = Math.max(supportY, stairTop);
+          }
+        } else {
+          const topY = obs.y + obs.h / 2;
+          if (y + 0.5 >= topY) {
+            supportY = Math.max(supportY, topY);
+          }
+        }
+      }
+    }
+    return supportY;
+  }
+
+  // 수평 벽 충돌 검사 (계단 및 발 밑 0.45m 이하 턱은 자연스럽게 올라감)
+  collidesHorizontal(x, y, z, r, h) {
+    for (const obs of this.obstacles) {
+      if (obs.type === 'stair') continue;
       const halfW = obs.w / 2 + r;
       const halfD = obs.d / 2 + r;
       const minY = obs.y - obs.h / 2;
@@ -145,8 +229,26 @@ export class GameRoom {
       if (
         Math.abs(x - obs.x) < halfW &&
         Math.abs(z - obs.z) < halfD &&
-        y < maxY &&
+        y + 0.45 < maxY &&
         y + h > minY
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 총알 장애물 충돌 검사
+  bulletHitsObstacle(x, y, z) {
+    for (const obs of this.obstacles) {
+      const halfW = obs.w / 2;
+      const halfD = obs.d / 2;
+      const minY = obs.y - obs.h / 2;
+      const maxY = obs.y + obs.h / 2;
+      if (
+        Math.abs(x - obs.x) < halfW &&
+        Math.abs(z - obs.z) < halfD &&
+        y >= minY && y <= maxY
       ) {
         return true;
       }
@@ -156,27 +258,31 @@ export class GameRoom {
 
   spawnBullet(p) {
     const now = Date.now();
-    if (p.hp <= 0 || now - p.lastShot < 200) return;
+    const spec = WEAPONS[p.weapon] || WEAPONS.pistol;
+    if (p.hp <= 0 || now - p.lastShot < spec.cooldown) return;
     p.lastShot = now;
 
-    // 3D 시선 방향 벡터 계산 (Three.js Euler YXZ 기준)
-    const dirX = -Math.sin(p.yaw) * Math.cos(p.pitch);
-    const dirY = Math.sin(p.pitch);
-    const dirZ = -Math.cos(p.yaw) * Math.cos(p.pitch);
+    // 탄 퍼짐(Spread) 적용
+    const yaw = p.yaw + (Math.random() - 0.5) * spec.spread;
+    const pitch = p.pitch + (Math.random() - 0.5) * spec.spread;
 
-    const speed = 1.8;
-    const eyeHeight = p.y + 1.5;
+    const dirX = -Math.sin(yaw) * Math.cos(pitch);
+    const dirY = Math.sin(pitch);
+    const dirZ = -Math.cos(yaw) * Math.cos(pitch);
+    const eyeHeight = p.y + 1.55;
 
     this.bullets.push({
       ownerId: p.id,
-      color: p.color,
+      weapon: p.weapon,
+      damage: spec.damage,
+      color: p.weapon === 'sniper' ? '#ffdd00' : '#ffaa33',
       x: p.x + dirX * 1.1,
       y: eyeHeight + dirY * 1.1,
       z: p.z + dirZ * 1.1,
-      vx: dirX * speed,
-      vy: dirY * speed,
-      vz: dirZ * speed,
-      life: 50,
+      vx: dirX * spec.speed,
+      vy: dirY * spec.speed,
+      vz: dirZ * spec.speed,
+      life: 45,
     });
   }
 
@@ -186,13 +292,12 @@ export class GameRoom {
 
   update() {
     const now = Date.now();
-    const moveSpeed = 0.35;
+    const moveSpeed = 0.34;
     const playerRadius = 0.6;
     const playerHeight = 1.9;
     const halfArena = this.arenaSize / 2 - playerRadius;
     const events = [];
 
-    // 1. 플레이어 3D 이동 및 점프 처리
     for (const p of this.players.values()) {
       if (p.hp <= 0) {
         if (now >= p.deadUntil) {
@@ -206,7 +311,6 @@ export class GameRoom {
         continue;
       }
 
-      // 시야각(yaw) 기준 전후좌우 벡터
       const forwardX = -Math.sin(p.yaw);
       const forwardZ = -Math.cos(p.yaw);
       const rightX = Math.cos(p.yaw);
@@ -225,30 +329,32 @@ export class GameRoom {
         dz = (dz / len) * moveSpeed;
 
         const nextX = Math.max(-halfArena, Math.min(halfArena, p.x + dx));
-        if (!this.collidesWithObstacles(nextX, p.y, p.z, playerRadius, playerHeight)) {
+        if (!this.collidesHorizontal(nextX, p.y, p.z, playerRadius, playerHeight)) {
           p.x = nextX;
         }
 
         const nextZ = Math.max(-halfArena, Math.min(halfArena, p.z + dz));
-        if (!this.collidesWithObstacles(p.x, p.y, nextZ, playerRadius, playerHeight)) {
+        if (!this.collidesHorizontal(p.x, p.y, nextZ, playerRadius, playerHeight)) {
           p.z = nextZ;
         }
       }
 
-      // 점프 및 중력
-      if (p.input.jump && p.y === 0) {
+      // 지형 지지 높이(바닥/계단/옥상) 계산 및 점프/중력 처리
+      const groundY = this.getSupportHeight(p.x, p.y, p.z, playerRadius);
+      if (p.input.jump && Math.abs(p.y - groundY) < 0.08) {
         p.vy = 0.42;
       }
+
       p.y += p.vy;
-      if (p.y > 0) {
-        p.vy -= 0.025; // 중력 가속도
+      if (p.y > groundY) {
+        p.vy -= 0.026;
       } else {
-        p.y = 0;
+        p.y = groundY;
         p.vy = 0;
       }
     }
 
-    // 2. 3D 총알 물리 및 피격 판정
+    // 총알 업데이트 및 피격 판정
     for (let i = this.bullets.length - 1; i >= 0; i--) {
       const b = this.bullets[i];
       b.x += b.vx;
@@ -261,7 +367,7 @@ export class GameRoom {
         b.y < 0 ||
         Math.abs(b.x) > this.arenaSize / 2 ||
         Math.abs(b.z) > this.arenaSize / 2 ||
-        this.collidesWithObstacles(b.x, b.y, b.z, 0.15, 0.15)
+        this.bulletHitsObstacle(b.x, b.y, b.z)
       ) {
         events.push({ type: 'hit', x: b.x, y: b.y, z: b.z, color: b.color });
         this.bullets.splice(i, 1);
@@ -271,25 +377,29 @@ export class GameRoom {
       for (const target of this.players.values()) {
         if (target.id === b.ownerId || target.hp <= 0) continue;
         const horizDist = Math.hypot(target.x - b.x, target.z - b.z);
-        if (horizDist < 0.75 && b.y >= target.y && b.y <= target.y + playerHeight) {
-          target.hp -= 25;
-          events.push({ type: 'hit', x: b.x, y: b.y, z: b.z, color: b.color });
+        if (horizDist < 0.72 && b.y >= target.y && b.y <= target.y + playerHeight) {
+          target.hp -= b.damage;
+          events.push({ type: 'hit', x: b.x, y: b.y, z: b.z, color: '#ef4444' });
 
           if (target.hp <= 0) {
             target.hp = 0;
             target.deaths += 1;
             target.deadUntil = now + 3000;
             const killer = this.players.get(b.ownerId);
-            if (killer) killer.kills += 1;
+            if (killer) {
+              killer.kills += 1;
+              killer.credits += 1; // 무기 구매용 킬 포인트 +1 지급
+            }
 
             events.push({
               type: 'kill',
               killer: killer ? killer.name : 'Unknown',
               victim: target.name,
+              weapon: b.weapon.toUpperCase(),
               x: target.x,
               y: target.y + 1,
               z: target.z,
-              color: target.color,
+              color: '#ef4444',
             });
           }
 
@@ -299,7 +409,6 @@ export class GameRoom {
       }
     }
 
-    // 3. 3D 스냅샷 브로드캐스트
     const snapshot = JSON.stringify({
       type: 'state',
       players: Array.from(this.players.values()).map((p) => ({
@@ -312,7 +421,10 @@ export class GameRoom {
         yaw: Math.round(p.yaw * 100) / 100,
         hp: p.hp,
         kills: p.kills,
+        credits: p.credits,
         deaths: p.deaths,
+        weapon: p.weapon,
+        ownedWeapons: p.ownedWeapons,
       })),
       bullets: this.bullets.map((b) => ({
         x: Math.round(b.x * 10) / 10,
