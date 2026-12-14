@@ -731,6 +731,7 @@
 
     // 입력 및 포인터 락
     const input = { f: false, b: false, l: false, r: false, jump: false, sprint: false, crouch: false };
+    let jumpHeld = false;   // Space 탭 감지 (비현실적 연속 바운드 방지)
     let yaw = 0;
     let pitch = 0;
     let isFiring = false;

@@ -79,12 +79,12 @@ export class GameRoom {
       { x: 0, y: 2.4, z: -56, w: 22, h: 4.8, d: 12, type: 'building' },
       { x: 0, y: 2.4, z: 56, w: 22, h: 4.8, d: 12, type: 'building' },
 
-      // 5. 나무 보급 상자 스텝 (점프로 컨테이너 위까지 등반 가능)
-      { x: -46, y: 0.9, z: -9, w: 2.2, h: 1.8, d: 2.2, type: 'crate' },
-      { x: -46, y: 2.7, z: -7.5, w: 2.2, h: 1.8, d: 2.2, type: 'crate' },
+      // 5. 나무 보급 상자 스텝 (현실적 점프 높이(~1.2m)에 맞춰 컨테이너까지 3단 등반 경로로 재구성)
+      { x: -46, y: 0.75, z: -9, w: 2.2, h: 1.5, d: 2.2, type: 'crate' },
+      { x: -44.2, y: 1.5, z: -7.5, w: 2.2, h: 1.5, d: 2.2, type: 'crate' },
 
-      { x: 46, y: 0.9, z: 9, w: 2.2, h: 1.8, d: 2.2, type: 'crate' },
-      { x: 46, y: 2.7, z: 7.5, w: 2.2, h: 1.8, d: 2.2, type: 'crate' },
+      { x: 46, y: 0.75, z: 9, w: 2.2, h: 1.5, d: 2.2, type: 'crate' },
+      { x: 44.2, y: 1.5, z: 7.5, w: 2.2, h: 1.5, d: 2.2, type: 'crate' },
 
       // 6. 광장 콘크리트 방호벽 및 엄폐물
       { x: -24, y: 0.75, z: -24, w: 9, h: 1.5, d: 1.0, type: 'concrete' },
@@ -97,6 +97,40 @@ export class GameRoom {
       { x: 85, y: 0.75, z: 0, w: 1.0, h: 1.5, d: 18, type: 'concrete' },
     ];
 
+    // 오버워치식 팀 스폰 구역 (진영별 완전 분리된 안전 스폰 룸)
+    // [centerX, centerZ] — 코너 4개 방면, 중앙 전장(0,0)에서 충분히 이격
+    this.spawnZones = [
+      { name: 'RED',   cx: -98, cz: -98, minX: -112, maxX: -84, minZ: -112, maxZ: -84, color: '#ef4444' },
+      { name: 'BLUE',  cx:  98, cz: -98, minX:  84, maxX: 112, minZ: -112, maxZ: -84, color: '#3b82f6' },
+      { name: 'GREEN', cx: -98, cz:  98, minX: -112, maxX: -84, minZ:  84, maxZ: 112, color: '#10b981' },
+      { name: 'AMBER', cx:  98, cz:  98, minX:  84, maxX: 112, minZ:  84, maxZ: 112, color: '#f59e0b' },
+    ];
+
+    // 스폰 구역 경계벽 (물리 충돌 + 클라이언트 렌더링용 obstacles) — 4면 완전 폐쇄형 안전 룸
+    for (const zn of this.spawnZones) {
+      const w = zn.maxX - zn.minX;
+      const d = zn.maxZ - zn.minZ;
+      const t = 1.0;
+      const h = 5.0;
+      this.obstacles.push(
+        { x: zn.cx, y: h / 2, z: zn.minZ, w: w + t, h, d: t, type: 'zone_wall' },
+        { x: zn.cx, y: h / 2, z: zn.maxZ, w: w + t, h, d: t, type: 'zone_wall' },
+        { x: zn.minX, y: h / 2, z: zn.cz, w: t, h, d: d + t, type: 'zone_wall' },
+        { x: zn.maxX, y: h / 2, z: zn.cz, w: t, h, d: d + t, type: 'zone_wall' }
+      );
+    }
+
+    // 구역 내 엄폐물 (팀별 동일 레이아웃) — 스폰 지점(중앙)과 겹치지 않게 배치
+    for (const zn of this.spawnZones) {
+      this.obstacles.push(
+        { x: zn.cx - 7, y: 0.75, z: zn.cz, w: 1.0, h: 1.5, d: 10, type: 'concrete' },
+        { x: zn.cx + 7, y: 0.75, z: zn.cz, w: 1.0, h: 1.5, d: 10, type: 'concrete' },
+        { x: zn.cx, y: 0.9, z: zn.cz - 7, w: 5, h: 1.8, d: 2.5, type: 'crate' },
+        { x: zn.cx, y: 0.9, z: zn.cz + 7, w: 5, h: 1.8, d: 2.5, type: 'crate' }
+      );
+    }
+
+    this.zoneAssignments = []; // 라운드 로빈 진영 배정
     this.tickInterval = null;
   }
 
@@ -115,14 +149,15 @@ export class GameRoom {
     const teamColors = ['#3b82f6', '#ef4444', '#10b981', '#f59e0b', '#8b5cf6', '#06b6d4'];
     const color = teamColors[Math.floor(Math.random() * teamColors.length)];
 
-    const spawn = this.getSafeSpawn();
+    // 먼저 플레이어를 등록한 뒤, 배정된 스폰 구역 내부에서만 스폰 지점을 생성
     const player = {
       id,
       name,
       color,
-      x: spawn.x,
+      x: 0,
       y: 0,
-      z: spawn.z,
+      z: 0,
+      zone: null,
       vx: 0,
       vy: 0,
       vz: 0,
@@ -145,12 +180,23 @@ export class GameRoom {
     this.sessions.set(ws, id);
     this.players.set(id, player);
 
+    // 진영(스폰 구역) 배정 및 해당 구역 내부 스폰
+    const zone = this.assignZone(player);
+    const spawn = this.getZoneSpawn(zone);
+    player.x = spawn.x;
+    player.z = spawn.z;
+    // 자신의 구역 중심을 바라보도록 초기 시야 설정
+    player.yaw = Math.atan2(player.x - zone.cx, player.z - zone.cz);
+
     ws.send(JSON.stringify({
       type: 'init',
       id,
       arenaSize: this.arenaSize,
       obstacles: this.obstacles,
       weapons: WEAPONS,
+      spawnZones: this.spawnZones,
+      myZone: zone.name,
+      zoneColor: zone.color,
     }));
 
     if (!this.tickInterval) this.startLoop();
@@ -211,6 +257,32 @@ export class GameRoom {
       }
     }
     return { x: -95, z: -95 };
+  }
+
+  // 오버워치식: 플레이어에게 진영(스폰 구역)을 라운드 로빈으로 배정
+  assignZone(p) {
+    const counts = this.spawnZones.map(() => 0);
+    for (const other of this.players.values()) {
+      if (other.id !== p.id && other.zone != null) counts[other.zone]++;
+    }
+    let best = 0;
+    for (let i = 1; i < this.spawnZones.length; i++) {
+      if (counts[i] < counts[best]) best = i;
+    }
+    p.zone = best;
+    return this.spawnZones[best];
+  }
+
+  // 지정된 스폰 구역 내부에서만 안전 스폰 지점을 생성 (구역 분리 보장)
+  getZoneSpawn(zone) {
+    for (let i = 0; i < 30; i++) {
+      const x = zone.minX + 4 + Math.random() * (zone.maxX - zone.minX - 8);
+      const z = zone.minZ + 4 + Math.random() * (zone.maxZ - zone.minZ - 8);
+      if (!this.collidesHorizontal(x, 0, z, 1.2, 2.0)) {
+        return { x, z };
+      }
+    }
+    return { x: zone.cx, z: zone.cz };
   }
 
   getSupportHeight(x, y, z, r) {
@@ -331,7 +403,9 @@ export class GameRoom {
     for (const p of this.players.values()) {
       if (p.hp <= 0) {
         if (now >= p.deadUntil) {
-          const spawn = this.getSafeSpawn();
+          // 부활 시에도 반드시 배정된 스폰 구역 내부로만 리스폰 (구역 분리 유지)
+          const zone = this.spawnZones[p.zone ?? 0];
+          const spawn = this.getZoneSpawn(zone);
           p.x = spawn.x;
           p.y = 0;
           p.z = spawn.z;
@@ -374,10 +448,10 @@ export class GameRoom {
         wishZ /= len;
       }
 
-      // 관성 가속 & 지면 마찰력 vs 공중 공기저항
-      const maxSpeed = p.crouching ? 0.18 : (canSprint ? 0.48 : 0.33);
-      const accel = p.grounded ? 0.15 : 0.022;
-      const friction = p.grounded ? 0.72 : 0.988;
+      // 관성 가속 & 지면 마찰력 vs 공중 공기저항 (조작감 개선: 즉각적 반응 + 부드러운 정지)
+      const maxSpeed = p.crouching ? 0.18 : (canSprint ? 0.46 : 0.32);
+      const accel = p.grounded ? 0.17 : 0.035;   // 공중에서도 약간의 조향 가능 (과도한 얼음판 느낌 제거)
+      const friction = p.grounded ? 0.70 : 0.985;
 
       p.vx = p.vx * friction + wishX * accel;
       p.vz = p.vz * friction + wishZ * accel;
@@ -388,10 +462,23 @@ export class GameRoom {
         p.vz = (p.vz / currentSpeed) * maxSpeed;
       }
 
+      // 계단 자동 승하차 (step-up): 상승분은 수평 이동에 합산하여 걸림 없이 계단을 오름
+      const curSupport = this.getSupportHeight(p.x, p.y, p.z, playerRadius);
+
+      const applyStepUp = (nx, nz) => {
+        const newSupport = this.getSupportHeight(nx, p.y, nz, playerRadius);
+        if (newSupport <= curSupport + 0.55 && newSupport >= p.y - 0.001) {
+          p.y = newSupport;
+          p.grounded = true;
+          p.vy = 0;
+        }
+      };
+
       // 수평 벽 슬라이딩 충돌
       const nextX = Math.max(-halfArena, Math.min(halfArena, p.x + p.vx));
       if (!this.collidesHorizontal(nextX, p.y, p.z, playerRadius, playerHeight)) {
         p.x = nextX;
+        applyStepUp(p.x, p.z);
       } else {
         p.vx = 0;
       }
@@ -399,28 +486,29 @@ export class GameRoom {
       const nextZ = Math.max(-halfArena, Math.min(halfArena, p.z + p.vz));
       if (!this.collidesHorizontal(p.x, p.y, nextZ, playerRadius, playerHeight)) {
         p.z = nextZ;
+        applyStepUp(p.x, p.z);
       } else {
         p.vz = 0;
       }
 
-      // 현실적 포물선 점프 물리 (체공 정점 중력 감쇠 + 착지 충격량)
+      // 현실적 포물선 점프 물리 (30Hz 기준 중력 0.045/tick ≈ 1.35m/s² — 게임 스케일 1G, 점프 높이 ~1.1m)
       const groundY = this.getSupportHeight(p.x, p.y, p.z, playerRadius);
 
-      if (p.input.jump && p.grounded && !p.crouching && p.stamina >= 12) {
-        p.vy = 0.41;
+      if (p.input.jump && !p.jumpConsumed && p.grounded && !p.crouching && p.stamina >= 12) {
+        p.vy = 0.31;            // 약 9.3 m/s 환산 — 사람 점프 높이에 맞는 현실 수직속도
         p.grounded = false;
         p.stamina -= 12;
-        p.vx *= 1.14;
-        p.vz *= 1.14;
+        p.vx *= 1.06;           // 전방 모멘텀 소폭 보존 (과도한 공중 가속 제거)
+        p.vz *= 1.06;
+        p.jumpConsumed = true;  // 탭 점프 1회 보장: Space를 다시 누르기 전까지 재점프 불가
         events.push({ type: 'jump', playerId: p.id, x: p.x, y: p.y, z: p.z });
       }
+      if (!p.input.jump) p.jumpConsumed = false;
 
       p.y += p.vy;
       if (p.y > groundY + 0.01) {
         p.grounded = false;
-        // 정점 부근(|vy| < 0.08)에서 실제 점프 체공감 구현
-        const apexGravityScale = Math.abs(p.vy) < 0.08 ? 0.78 : 1.0;
-        p.vy -= 0.024 * apexGravityScale;
+        p.vy -= 0.045;          // 일정한 중력 가속도 (비현실적인 장기 체공/floating 제거)
       } else {
         if (!p.grounded) {
           const impactVy = p.vy;
@@ -537,6 +625,7 @@ export class GameRoom {
         vz: Math.round(p.vz * 100) / 100,
         grounded: p.grounded,
         crouching: p.crouching,
+        zone: p.zone,
         stamina: Math.round(p.stamina),
         yaw: Math.round(p.yaw * 100) / 100,
         hp: p.hp,
