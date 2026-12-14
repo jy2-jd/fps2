@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>CLOUDFLARE 3D FPS DEATHMATCH</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body { background: #050811; color: #fff; font-family: 'Segoe UI', sans-serif; overflow: hidden; }
+    #lobby {
+      position: absolute; inset: 0;
+      display: flex; justify-content: center; align-items: center;
+      background: radial-gradient(circle at center, #0f172a 0%, #050811 100%);
+      z-index: 20;
+    }
+    .panel {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid #00f3ff;
+      box-shadow: 0 0 35px rgba(0, 243, 255, 0.25);
+      padding: 2.5rem; border-radius: 12px; width: 380px; text-align: center;
+    }
+    .panel h1 { color: #00f3ff; font-size: 1.6rem; margin-bottom: 0.4rem; }
+    .panel p { color: #94a3b8; font-size: 0.85rem; margin-bottom: 1.5rem; }
+    input {
+      width: 100%; padding: 0.75rem 1rem; margin-bottom: 1rem;
+      background: #0b0f19; border: 1px solid #334155; border-radius: 6px;
+      color: #fff; font-size: 1rem; outline: none;
+    }
+    input:focus { border-color: #00f3ff; }
+    button {
+      width: 100%; padding: 0.85rem; background: #00f3ff; color: #050811;
+      font-weight: 800; font-size: 1rem; border: none; border-radius: 6px; cursor: pointer;
+    }
+    button:hover { background: #38bdf8; }
+
+    /* HUD 요소 */
+    #hud { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+    #crosshair {
+      position: absolute; top: 50%; left: 50%;
+      width: 18px; height: 18px; transform: translate(-50%, -50%);
+    }
+    #crosshair::before, #crosshair::after {
+      content: ''; position: absolute; background: #00f3ff;
+    }
+    #crosshair::before { top: 8px; left: 0; width: 18px; height: 2px; }
+    #crosshair::after { left: 8px; top: 0; width: 2px; height: 18px; }
+
+    #hp-box {
+      position: absolute; bottom: 24px; left: 24px;
+      background: rgba(11, 15, 25, 0.75); border: 1px solid #1e293b;
+      padding: 12px 18px; border-radius: 8px; width: 220px;
+    }
+    #hp-text { font-size: 1.2rem; font-weight: bold; color: #00ff66; margin-bottom: 6px; }
+    #hp-bar-bg { width: 100%; height: 8px; background: #1e293b; border-radius: 4px; overflow: hidden; }
+    #hp-bar { width: 100%; height: 100%; background: #00ff66; transition: width 0.1s; }
+
+    #scoreboard {
+      position: absolute; top: 16px; right: 16px;
+      background: rgba(11, 15, 25, 0.75); border: 1px solid rgba(255,255,255,0.1);
+      padding: 12px 16px; border-radius: 8px; min-width: 190px;
+    }
+    #scoreboard h3 { font-size: 0.8rem; color: #00f3ff; margin-bottom: 6px; }
+    .score-row { display: flex; justify-content: space-between; font-size: 0.85rem; margin: 3px 0; }
+
+    #kill-feed { position: absolute; top: 16px; left: 16px; display: flex; flex-direction: column; gap: 4px; }
+    .kill-msg { background: rgba(15,23,42,0.85); border-left: 3px solid #ff007f; padding: 4px 10px; font-size: 0.82rem; }
+
+    #pointer-overlay {
+      display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65);
+      justify-content: center; align-items: center; z-index: 15; cursor: pointer;
+    }
+    #pointer-overlay span {
+      background: #00f3ff; color: #050811; padding: 14px 28px;
+      border-radius: 8px; font-weight: bold; font-size: 1.1rem;
+    }
+    #death-screen {
+      display: none; position: fixed; inset: 0; background: rgba(180, 0, 40, 0.35);
+      justify-content: center; align-items: center; font-size: 2rem; font-weight: 900; z-index: 12;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="lobby">
+    <div class="panel">
+      <h1>EDGE 3D FPS</h1>
+      <p>Cloudflare Workers + Durable Objects + Three.js</p>
+      <input type="text" id="nickname" placeholder="닉네임 입력" maxlength="14" />
+      <input type="text" id="room" placeholder="방 코드" value="fps-arena-1" maxlength="20" />
+      <button id="join-btn">3D 전장 입장</button>
+    </div>
+  </div>
+
+  <div id="pointer-overlay"><span>화면을 클릭하여 조준 시작 (ESC: 마우스 해제)</span></div>
+  <div id="death-screen">사망했습니다! 3초 후 리스폰...</div>
+
+  <div id="hud">
+    <div id="crosshair"></div>
+    <div id="kill-feed"></div>
+    <div id="scoreboard"><h3>LEADERBOARD</h3><div id="score-list"></div></div>
+    <div id="hp-box">
+      <div id="hp-text">HP 100</div>
+      <div id="hp-bar-bg"><div id="hp-bar"></div></div>
+    </div>
+  </div>
+
+  <!-- Three.js CDN -->
+  <script type="importmap">
+    { "imports": { "three": "https://unpkg.com/three@0.169.0/build/three.module.js" } }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    let ws = null;
+    let myId = null;
+    const remotePlayers = new Map();
+    const bulletMeshes = [];
+    const particles = [];
+
+    // Three.js 씬 & 카메라 초기화
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x060a14);
+    scene.fog = new THREE.FogExp2(0x060a14, 0.015);
+
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 200);
+    camera.rotation.order = 'YXZ';
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    // 조명 설정
+    const hemiLight = new THREE.HemisphereLight(0x00f3ff, 0x1e293b, 1.1);
+    scene.add(hemiLight);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(20, 40, 20);
+    scene.add(dirLight);
+
+    // 1인칭 총기 뷰모델 (카메라에 부착)
+    const gunGroup = new THREE.Group();
+    const gunBody = new THREE.Mesh(
+      new THREE.BoxGeometry(0.12, 0.14, 0.55),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.7, roughness: 0.3 })
+    );
+    const gunNeon = new THREE.Mesh(
+      new THREE.BoxGeometry(0.13, 0.03, 0.45),
+      new THREE.MeshBasicMaterial({ color: 0x00f3ff })
+    );
+    gunNeon.position.y = 0.04;
+    gunGroup.add(gunBody, gunNeon);
+    gunGroup.position.set(0.28, -0.25, -0.45);
+    camera.add(gunGroup);
+    scene.add(camera);
+
+    // 맵 빌드 함수
+    function buildArena(size, obstacles) {
+      const grid = new THREE.GridHelper(size, size / 2, 0x00f3ff, 0x1e293b);
+      scene.add(grid);
+
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(size, size),
+        new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.8 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.y = -0.01;
+      scene.add(floor);
+
+      // 외곽 네온 벽
+      const wallMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0x003344 });
+      const wallGeo = new THREE.BoxGeometry(size, 6, 1);
+      const positions = [
+        [0, 3, -size / 2, 0],
+        [0, 3, size / 2, 0],
+        [-size / 2, 3, 0, Math.PI / 2],
+        [size / 2, 3, 0, Math.PI / 2],
+      ];
+      for (const [x, y, z, rot] of positions) {
+        const w = new THREE.Mesh(wallGeo, wallMat);
+        w.position.set(x, y, z);
+        w.rotation.y = rot;
+        scene.add(w);
+      }
+
+      // 3D 엄폐물
+      const obsMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4 });
+      const edgeMat = new THREE.LineBasicMaterial({ color: 0x00f3ff });
+      for (const o of obstacles) {
+        const geo = new THREE.BoxGeometry(o.w, o.h, o.d);
+        const mesh = new THREE.Mesh(geo, obsMat);
+        mesh.position.set(o.x, o.y, o.z);
+        const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat);
+        mesh.add(edges);
+        scene.add(mesh);
+      }
+    }
+
+    // 다른 플레이어 3D 캐릭터 메시 생성
+    function createPlayerMesh(colorHex) {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.45, 0.45, 1.4, 16),
+        new THREE.MeshStandardMaterial({ color: colorHex, emissive: colorHex, emissiveIntensity: 0.25 })
+      );
+      body.position.y = 0.7;
+
+      const head = new THREE.Mesh(
+        new THREE.SphereGeometry(0.32, 16, 16),
+        new THREE.MeshStandardMaterial({ color: 0xffffff })
+      );
+      head.position.y = 1.65;
+
+      const visor = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.14, 0.25),
+        new THREE.MeshBasicMaterial({ color: 0x00f3ff })
+      );
+      visor.position.set(0, 1.68, -0.22);
+
+      group.add(body, head, visor);
+      scene.add(group);
+      return group;
+    }
+
+    // Web Audio 효과음
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function playLaserSound() {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(680, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(110, audioCtx.currentTime + 0.09);
+      gain.gain.setValueAtTime(0.07, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.09);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.09);
+    }
+
+    // 입력 및 포인터 락
+    const input = { f: false, b: false, l: false, r: false, jump: false };
+    let yaw = 0;
+    let pitch = 0;
+    let isFiring = false;
+    let recoilOffset = 0;
+
+    const pointerOverlay = document.getElementById('pointer-overlay');
+    pointerOverlay.onclick = () => renderer.domElement.requestPointerLock();
+
+    document.addEventListener('pointerlockchange', () => {
+      const locked = document.pointerLockElement === renderer.domElement;
+      pointerOverlay.style.display = locked ? 'none' : 'flex';
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      yaw -= e.movementX * 0.0022;
+      pitch -= e.movementY * 0.0022;
+      pitch = Math.max(-Math.PI / 2.2, Math.min(Math.PI / 2.2, pitch));
+    });
+
+    window.addEventListener('mousedown', (e) => {
+      if (e.button === 0 && document.pointerLockElement === renderer.domElement) isFiring = true;
+    });
+    window.addEventListener('mouseup', () => { isFiring = false; });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'KeyW') input.f = true;
+      if (e.code === 'KeyS') input.b = true;
+      if (e.code === 'KeyA') input.l = true;
+      if (e.code === 'KeyD') input.r = true;
+      if (e.code === 'Space') input.jump = true;
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'KeyW') input.f = false;
+      if (e.code === 'KeyS') input.b = false;
+      if (e.code === 'KeyA') input.l = false;
+      if (e.code === 'KeyD') input.r = false;
+      if (e.code === 'Space') input.jump = false;
+    });
+
+    // 서버 연결
+    document.getElementById('join-btn').onclick = () => {
+      const name = document.getElementById('nickname').value.trim() || 'Runner_' + Math.floor(Math.random() * 999);
+      const room = document.getElementById('room').value.trim() || 'fps-arena-1';
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws?room=${encodeURIComponent(room)}&name=${encodeURIComponent(name)}`);
+
+      ws.onopen = () => {
+        document.getElementById('lobby').style.display = 'none';
+        document.getElementById('hud').style.display = 'block';
+        pointerOverlay.style.display = 'flex';
+        renderer.domElement.requestPointerLock();
+        animate();
+      };
+
+      ws.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        if (data.type === 'init') {
+          myId = data.id;
+          buildArena(data.arenaSize, data.obstacles);
+        } else if (data.type === 'state') {
+          syncState(data);
+        }
+      };
+
+      ws.onclose = () => { alert('연결이 종료되었습니다.'); location.reload(); };
+    };
+
+    let myTargetPos = new THREE.Vector3(0, 1.6, 0);
+
+    function syncState(data) {
+      const seenIds = new Set();
+
+      for (const p of data.players) {
+        seenIds.add(p.id);
+        if (p.id === myId) {
+          myTargetPos.set(p.x, p.y + 1.6, p.z);
+          document.getElementById('hp-text').textContent = `HP ${p.hp}`;
+          document.getElementById('hp-bar').style.width = `${p.hp}%`;
+          document.getElementById('death-screen').style.display = p.hp <= 0 ? 'flex' : 'none';
+          continue;
+        }
+
+        let rp = remotePlayers.get(p.id);
+        if (!rp) {
+          rp = { mesh: createPlayerMesh(p.color), targetPos: new THREE.Vector3(), yaw: 0 };
+          remotePlayers.set(p.id, rp);
+        }
+        rp.mesh.visible = p.hp > 0;
+        rp.targetPos.set(p.x, p.y, p.z);
+        rp.yaw = p.yaw;
+      }
+
+      for (const [id, rp] of remotePlayers.entries()) {
+        if (!seenIds.has(id)) {
+          scene.remove(rp.mesh);
+          remotePlayers.delete(id);
+        }
+      }
+
+      // 총알 메시 동기화
+      while (bulletMeshes.length < data.bullets.length) {
+        const m = new THREE.Mesh(
+          new THREE.SphereGeometry(0.14, 8, 8),
+          new THREE.MeshBasicMaterial({ color: 0x00f3ff })
+        );
+        scene.add(m);
+        bulletMeshes.push(m);
+      }
+      for (let i = 0; i < bulletMeshes.length; i++) {
+        if (i < data.bullets.length) {
+          const b = data.bullets[i];
+          bulletMeshes[i].visible = true;
+          bulletMeshes[i].position.set(b.x, b.y, b.z);
+          bulletMeshes[i].material.color.set(b.color);
+        } else {
+          bulletMeshes[i].visible = false;
+        }
+      }
+
+      // 이벤트 및 파티클 처리
+      for (const ev of data.events) {
+        if (ev.type === 'hit' || ev.type === 'kill') {
+          spawn3DParticles(ev.x, ev.y, ev.z, ev.color, ev.type === 'kill' ? 20 : 6);
+        }
+        if (ev.type === 'kill') {
+          const el = document.createElement('div');
+          el.className = 'kill-msg';
+          el.textContent = `${ev.killer} ⚡ ${ev.victim}`;
+          document.getElementById('kill-feed').appendChild(el);
+          setTimeout(() => el.remove(), 4000);
+        }
+      }
+
+      // 스코어보드
+      const sorted = [...data.players].sort((a, b) => b.kills - a.kills);
+      document.getElementById('score-list').innerHTML = sorted
+        .map(p => `<div class="score-row" style="color:${p.color}">
+          <span>${p.name}</span><span>${p.kills}K / ${p.deaths}D</span>
+        </div>`).join('');
+    }
+
+    function spawn3DParticles(x, y, z, color, count) {
+      const geo = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+      const mat = new THREE.MeshBasicMaterial({ color });
+      for (let i = 0; i < count; i++) {
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(x, y, z);
+        scene.add(mesh);
+        particles.push({
+          mesh,
+          vx: (Math.random() - 0.5) * 0.3,
+          vy: Math.random() * 0.25,
+          vz: (Math.random() - 0.5) * 0.3,
+          life: 25
+        });
+      }
+    }
+
+    // 30Hz 입력 전송
+    setInterval(() => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'input', input, yaw, pitch }));
+      if (isFiring) {
+        ws.send(JSON.stringify({ type: 'shoot' }));
+        playLaserSound();
+        recoilOffset = 0.08;
+      }
+    }, 1000 / 30);
+
+    // 60FPS 렌더링 루프
+    function animate() {
+      requestAnimationFrame(animate);
+
+      // 내 카메라 위치 보간 및 시선 각도 적용
+      camera.position.lerp(myTargetPos, 0.35);
+      camera.rotation.y = yaw;
+      camera.rotation.x = pitch;
+
+      // 총기 반동 복귀
+      recoilOffset *= 0.8;
+      gunGroup.position.z = -0.45 + recoilOffset;
+
+      // 다른 플레이어 보간 이동
+      for (const rp of remotePlayers.values()) {
+        rp.mesh.position.lerp(rp.targetPos, 0.35);
+        rp.mesh.rotation.y = rp.yaw;
+      }
+
+      // 3D 파티클 업데이트
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.mesh.position.x += pt.vx;
+        pt.mesh.position.y += pt.vy;
+        pt.mesh.position.z += pt.vz;
+        pt.vy -= 0.015;
+        pt.life--;
+        if (pt.life <= 0) {
+          scene.remove(pt.mesh);
+          particles.splice(i, 1);
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
