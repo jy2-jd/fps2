@@ -1,0 +1,18 @@
+name = "cf-serverless-deathmatch"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# HTML 파일을 모듈로 임포트하기 위한 설정
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+
+# Durable Objects 바인딩
+[[durable_objects.bindings]]
+name = "GAME_ROOM"
+class_name = "GameRoom"
+
+# Durable Objects 마이그레이션 (무료 플랜에서도 SQLite 백엔드로 사용 가능)
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameRoom"]

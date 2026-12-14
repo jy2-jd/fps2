@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLOUDFLARE EDGE DEATHMATCH</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background: #07090e;
+      color: #e2e8f0;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+    #lobby {
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid #00f3ff;
+      box-shadow: 0 0 30px rgba(0, 243, 255, 0.25);
+      padding: 2.5rem;
+      border-radius: 12px;
+      text-align: center;
+      width: 360px;
+      z-index: 10;
+    }
+    #lobby h1 {
+      font-size: 1.6rem;
+      color: #00f3ff;
+      text-shadow: 0 0 12px rgba(0, 243, 255, 0.7);
+      margin-bottom: 0.4rem;
+    }
+    #lobby p { font-size: 0.85rem; color: #94a3b8; margin-bottom: 1.5rem; }
+    input {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      margin-bottom: 1rem;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      color: #fff;
+      font-size: 1rem;
+      outline: none;
+    }
+    input:focus { border-color: #00f3ff; }
+    button {
+      width: 100%;
+      padding: 0.85rem;
+      background: #00f3ff;
+      color: #050811;
+      font-weight: 800;
+      font-size: 1rem;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    button:hover { background: #38bdf8; box-shadow: 0 0 15px #00f3ff; }
+    #game-wrapper { position: relative; display: none; }
+    canvas {
+      background: #0b0f19;
+      border: 2px solid #1e293b;
+      box-shadow: 0 0 40px rgba(0, 0, 0, 0.8);
+      cursor: crosshair;
+      max-width: 98vw;
+      max-height: 95vh;
+    }
+    #hud-scoreboard {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      background: rgba(11, 15, 25, 0.75);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 10px 14px;
+      border-radius: 8px;
+      min-width: 180px;
+      pointer-events: none;
+    }
+    #hud-scoreboard h3 { font-size: 0.8rem; color: #00f3ff; margin-bottom: 6px; letter-spacing: 1px; }
+    .score-row { display: flex; justify-content: space-between; font-size: 0.82rem; margin: 3px 0; }
+    #kill-feed {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .kill-msg {
+      background: rgba(15, 23, 42, 0.8);
+      border-left: 3px solid #ff007f;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="lobby">
+    <h1>EDGE DEATHMATCH</h1>
+    <p>Cloudflare Workers + Durable Objects</p>
+    <input type="text" id="nickname" placeholder="닉네임 입력 (예: CyberRunner)" maxlength="14" />
+    <input type="text" id="room" placeholder="방 코드 (기본: arena-1)" value="arena-1" maxlength="20" />
+    <button id="join-btn">전장 입장 (WASD 이동 / 클릭 사격)</button>
+  </div>
+
+  <div id="game-wrapper">
+    <div id="kill-feed"></div>
+    <div id="hud-scoreboard">
+      <h3>LEADERBOARD</h3>
+      <div id="score-list"></div>
+    </div>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const lobby = document.getElementById('lobby');
+    const gameWrapper = document.getElementById('game-wrapper');
+    const scoreList = document.getElementById('score-list');
+    const killFeed = document.getElementById('kill-feed');
+
+    let ws = null;
+    let myId = null;
+    let arena = { width: 1200, height: 800 };
+    let obstacles = [];
+    let players = new Map();
+    let bullets = [];
+    let particles = [];
+
+    const input = { up: false, down: false, left: false, right: false };
+    let mouse = { x: 0, y: 0 };
+    let isMouseDown = false;
+
+    // Web Audio 간단한 효과음
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function playSound(freq, type = 'sawtooth', duration = 0.08) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + duration);
+      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + duration);
+    }
+
+    document.getElementById('join-btn').onclick = () => {
+      const name = document.getElementById('nickname').value.trim() || 'Player_' + Math.floor(Math.random() * 999);
+      const room = document.getElementById('room').value.trim() || 'arena-1';
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws?room=${encodeURIComponent(room)}&name=${encodeURIComponent(name)}`);
+
+      ws.onopen = () => {
+        lobby.style.display = 'none';
+        gameWrapper.style.display = 'block';
+        requestAnimationFrame(render);
+      };
+
+      ws.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        if (data.type === 'init') {
+          myId = data.id;
+          arena = data.arena;
+          obstacles = data.obstacles;
+          canvas.width = arena.width;
+          canvas.height = arena.height;
+        } else if (data.type === 'state') {
+          syncState(data);
+        }
+      };
+
+      ws.onclose = () => {
+        alert('서버와의 연결이 종료되었습니다.');
+        location.reload();
+      };
+    };
+
+    function syncState(data) {
+      const activeIds = new Set();
+      for (const p of data.players) {
+        activeIds.add(p.id);
+        const existing = players.get(p.id);
+        if (existing) {
+          existing.targetX = p.x;
+          existing.targetY = p.y;
+          existing.angle = p.angle;
+          existing.hp = p.hp;
+          existing.kills = p.kills;
+          existing.deaths = p.deaths;
+        } else {
+          players.set(p.id, { ...p, targetX: p.x, targetY: p.y });
+        }
+      }
+      for (const id of players.keys()) {
+        if (!activeIds.has(id)) players.delete(id);
+      }
+
+      bullets = data.bullets;
+
+      // 이벤트 처리 (피격/킬 파티클)
+      for (const ev of data.events) {
+        if (ev.type === 'hit') {
+          spawnParticles(ev.x, ev.y, ev.color, 6);
+        } else if (ev.type === 'kill') {
+          spawnParticles(ev.x, ev.y, ev.color, 25);
+          playSound(180, 'square', 0.25);
+          addKillFeed(`${ev.killer} 🔫 ${ev.victim}`);
+        }
+      }
+
+      // 스코어보드 갱신
+      const sorted = [...players.values()].sort((a, b) => b.kills - a.kills);
+      scoreList.innerHTML = sorted
+        .map(p => `<div class="score-row" style="color:${p.color}">
+          <span>${p.name}</span>
+          <span>${p.kills}K / ${p.deaths}D</span>
+        </div>`).join('');
+    }
+
+    function addKillFeed(text) {
+      const el = document.createElement('div');
+      el.className = 'kill-msg';
+      el.textContent = text;
+      killFeed.appendChild(el);
+      setTimeout(() => el.remove(), 4000);
+    }
+
+    function spawnParticles(x, y, color, count) {
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 1 + Math.random() * 5;
+        particles.push({
+          x, y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          color,
+          life: 20 + Math.random() * 15
+        });
+      }
+    }
+
+    // 입력 이벤트 리스너
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'KeyW' || e.code === 'ArrowUp') input.up = true;
+      if (e.code === 'KeyS' || e.code === 'ArrowDown') input.down = true;
+      if (e.code === 'KeyA' || e.code === 'ArrowLeft') input.left = true;
+      if (e.code === 'KeyD' || e.code === 'ArrowRight') input.right = true;
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'KeyW' || e.code === 'ArrowUp') input.up = false;
+      if (e.code === 'KeyS' || e.code === 'ArrowDown') input.down = false;
+      if (e.code === 'KeyA' || e.code === 'ArrowLeft') input.left = false;
+      if (e.code === 'KeyD' || e.code === 'ArrowRight') input.right = false;
+    });
+    canvas.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+      mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+    });
+    canvas.addEventListener('mousedown', () => { isMouseDown = true; });
+    window.addEventListener('mouseup', () => { isMouseDown = false; });
+
+    // 30Hz 입력 전송 및 연사 처리
+    setInterval(() => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const me = players.get(myId);
+      const angle = me ? Math.atan2(mouse.y - me.y, mouse.x - me.x) : 0;
+      ws.send(JSON.stringify({ type: 'input', input, angle }));
+
+      if (isMouseDown && me && me.hp > 0) {
+        ws.send(JSON.stringify({ type: 'shoot' }));
+        playSound(520, 'triangle', 0.06);
+      }
+    }, 1000 / 30);
+
+    // 60FPS 렌더링 루프
+    function render() {
+      ctx.fillStyle = '#0b0f19';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // 그리드 배경
+      ctx.strokeStyle = 'rgba(0, 243, 255, 0.05)';
+      ctx.lineWidth = 1;
+      for (let x = 0; x < arena.width; x += 50) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, arena.height); ctx.stroke();
+      }
+      for (let y = 0; y < arena.height; y += 50) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(arena.width, y); ctx.stroke();
+      }
+
+      // 장애물 그리기
+      for (const obs of obstacles) {
+        ctx.fillStyle = '#1e293b';
+        ctx.strokeStyle = '#00f3ff';
+        ctx.lineWidth = 2;
+        ctx.fillRect(obs.x, obs.y, obs.w, obs.h);
+        ctx.strokeRect(obs.x, obs.y, obs.w, obs.h);
+      }
+
+      // 총알 그리기
+      for (const b of bullets) {
+        ctx.fillStyle = b.color;
+        ctx.shadowBlur = 10;
+        ctx.shadowColor = b.color;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+
+      // 플레이어 그리기 (선형 보간 적용)
+      for (const p of players.values()) {
+        p.x += (p.targetX - p.x) * 0.35;
+        p.y += (p.targetY - p.y) * 0.35;
+
+        if (p.hp <= 0) continue; // 사망 상태면 숨김
+
+        ctx.save();
+        ctx.translate(p.x, p.y);
+
+        // 총신
+        ctx.save();
+        ctx.rotate(p.angle);
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillRect(10, -4, 18, 8);
+        ctx.restore();
+
+        // 본체
+        ctx.fillStyle = p.color;
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        // 닉네임 및 체력바
+        ctx.fillStyle = '#fff';
+        ctx.font = '12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(p.name, 0, -28);
+
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(-18, -23, 36, 4);
+        ctx.fillStyle = '#00ff66';
+        ctx.fillRect(-18, -23, 36 * (p.hp / 100), 4);
+
+        ctx.restore();
+      }
+
+      // 파티클 업데이트 및 렌더링
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.x += pt.vx;
+        pt.y += pt.vy;
+        pt.life--;
+        if (pt.life <= 0) {
+          particles.splice(i, 1);
+          continue;
+        }
+        ctx.fillStyle = pt.color;
+        ctx.globalAlpha = pt.life / 35;
+        ctx.fillRect(pt.x, pt.y, 3, 3);
+        ctx.globalAlpha = 1;
+      }
+
+      requestAnimationFrame(render);
+    }
+  </script>
+</body>
+</html>
